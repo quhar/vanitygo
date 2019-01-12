@@ -5,7 +5,7 @@ import (
 	"log"
 	"net/http"
 
-	"github.com/quhar/vanitygo"
+	"kucharczyk.im/vanitygo"
 )
 
 var (
