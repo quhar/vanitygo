@@ -1,0 +1,18 @@
+{
+  "default_file": "",
+  "domains": [
+    {
+      "name": "kucharczyk.im",
+      "is_default": true,
+      "repos": [
+        {
+          "name": "vanitygo",
+          "vcs": "git",
+          "redirect_url": "https://github.com/quhar/vanitygo",
+          "redirect_http": "https://pkg.go.dev/kucharczyk.im/vanitygo",
+          "go_source": "_ https://github.com/quhar/vanitygo/tree/master{/dir} https://github.com/quhar/vanitygo/blob/master{/dir}/{file}#L{line}"
+        }
+      ]
+    }
+  ]
+}
