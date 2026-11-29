@@ -1,12 +1,18 @@
-// Package vanitygo redirects go get from vanity domain to VCS.
+// Package vanitygo redirects go get requests from vanity domains to VCS repositories.
 package vanitygo
 
 import (
+	"bytes"
+	"cmp"
 	"errors"
+	"fmt"
 	"html/template"
-	"io/ioutil"
-	"log"
+	"log/slog"
+	"net"
 	"net/http"
+	"os"
+	"path"
+	"slices"
 	"strings"
 )
 
@@ -15,116 +21,240 @@ const (
 	goGetValue = "1"
 )
 
-// Redirector redirects.
+// Redirector serves Go vanity import metadata and browser redirects.
 type Redirector struct {
-	repos   map[string]map[string]Repo
-	defFile string
+	domains      map[string][]Repo
+	defaultRepos []Repo
+	defFile      string
 }
 
-// TODO(quhar): Add go-source
-// <meta name="go-source" content="gopkg.in/yaml.v2 _ https://github.com/go-yaml/yaml/tree/v2{/dir} https://github.com/go-yaml/yaml/blob/v2{/dir}/{file}#L{line}">
-
-const respTmplTxt = `
-<!DOCTYPE html><html>
-    <head>
-        <meta name="go-import" content="{{.Path}} {{.VCS}} {{.Redirect}}">
-   		{{ if .RedirectHTTP}}
-		<meta http-equiv="refresh" content="0; url={{ .RedirectHTTP }}" />
-		{{end}}
-    </head>
+const respTmplTxt = `<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="go-import" content="{{.ImportPrefix}} {{.VCS}} {{.Redirect}}">
+{{- if .GoSource}}
+<meta name="go-source" content="{{.ImportPrefix}} {{.GoSource}}">
+{{- end}}
+{{- if .RedirectHTTP}}
+<meta http-equiv="refresh" content="0; url={{.RedirectHTTP}}">
+{{- end}}
+</head>
+<body>
+{{- if .RedirectHTTP}}
+Redirecting to <a href="{{.RedirectHTTP}}">{{.RedirectHTTP}}</a>...
+{{- end}}
+</body>
 </html>
 `
 
-type data struct {
-	Path         string
+type templateData struct {
+	ImportPrefix string
+	VCS          string
 	Redirect     string
 	RedirectHTTP string
-	VCS          string
+	GoSource     string
 }
 
 var respTmpl = template.Must(template.New("response").Parse(respTmplTxt))
 
-// New returns new redirector.
+// New creates a new Redirector from the provided configuration.
 func New(cnf *Config) (*Redirector, error) {
 	if cnf == nil {
-		return nil, errors.New("config cannot be empty")
+		return nil, errors.New("config cannot be nil")
 	}
+
 	rd := &Redirector{
-		repos:   make(map[string]map[string]Repo),
-		defFile: cnf.DefaultFile,
+		domains: make(map[string][]Repo, len(cnf.Domains)),
+		defFile: strings.TrimSpace(cnf.DefaultFile),
 	}
+
+	hasDefault := false
 	for _, d := range cnf.Domains {
-		dm := make(map[string]Repo)
-		for _, r := range d.Repos {
-			r.domain = d.Name
-			dm[r.Name] = r
+		domainName := strings.TrimRight(strings.ToLower(strings.TrimSpace(d.Name)), "/")
+		if domainName == "" {
+			return nil, errors.New("domain name cannot be empty")
 		}
-		rd.repos[d.Name] = dm
+		if _, exists := rd.domains[domainName]; exists {
+			return nil, fmt.Errorf("duplicate domain %q", domainName)
+		}
 		if d.IsDefault {
-			rd.repos[""] = dm
+			if hasDefault {
+				return nil, errors.New("multiple default domains configured")
+			}
+			hasDefault = true
+		}
+
+		seen := make(map[string]struct{}, len(d.Repos))
+		repos := make([]Repo, 0, len(d.Repos))
+		for _, r := range d.Repos {
+			name := strings.Trim(strings.TrimSpace(r.Name), "/")
+			if name == "" {
+				return nil, fmt.Errorf("domain %q: repo name cannot be empty", domainName)
+			}
+			if _, exists := seen[name]; exists {
+				return nil, fmt.Errorf("domain %q: duplicate repo %q", domainName, name)
+			}
+			seen[name] = struct{}{}
+
+			redirectURL := strings.TrimSpace(r.RedirectURL)
+			if redirectURL == "" {
+				return nil, fmt.Errorf("domain %q repo %q: redirect_url cannot be empty", domainName, name)
+			}
+
+			vcs := strings.TrimSpace(r.VCS)
+			if vcs == "" {
+				vcs = DefaultVCS
+			}
+
+			repos = append(repos, Repo{
+				domain:       domainName,
+				Name:         name,
+				VCS:          vcs,
+				RedirectURL:  redirectURL,
+				RedirectHTTP: strings.TrimSpace(r.RedirectHTTP),
+				GoSource:     strings.TrimSpace(r.GoSource),
+			})
+		}
+
+		// Sort longest prefixes first so nested repo paths match before parent paths.
+		slices.SortFunc(repos, func(a, b Repo) int {
+			return cmp.Compare(len(b.Name), len(a.Name))
+		})
+
+		rd.domains[domainName] = repos
+		if d.IsDefault {
+			rd.defaultRepos = repos
 		}
 	}
+
 	return rd, nil
 }
 
-// Handler handles incomming requests.
-func (r *Redirector) Handler(w http.ResponseWriter, req *http.Request) {
-	if req.Method != http.MethodGet {
-		status := http.StatusMethodNotAllowed
-		http.Error(w, http.StatusText(status), status)
-	}
-	if !goGet(req) {
-		r.handleDefault(w, req)
+// ServeHTTP handles incoming HTTP requests.
+func (r *Redirector) ServeHTTP(w http.ResponseWriter, req *http.Request) {
+	if req.Method != http.MethodGet && req.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
 		return
 	}
-	path := req.URL.Path
-	if strings.HasPrefix(path, "/") {
-		path = path[1:]
-	}
-	elems := strings.SplitN(path, "/", 2)
-	repos, ok := r.repos[req.Host]
-	if !ok {
-		repos = r.repos[""]
-	}
-	repo, ok := repos[elems[0]]
+
+	repo, ok := r.matchRepo(req.Host, req.URL.Path)
 	if !ok {
 		r.handleDefault(w, req)
 		return
 	}
-	redirect(w, req, repo)
+
+	if isGoGet(req) {
+		r.serveGoImport(w, req, repo)
+		return
+	}
+
+	if repo.RedirectHTTP != "" {
+		http.Redirect(w, req, repo.RedirectHTTP, http.StatusFound)
+		return
+	}
+
+	r.handleDefault(w, req)
 }
 
-func goGet(req *http.Request) bool {
-	gGet, ok := req.URL.Query()[goGetKey]
+// Handler is an alias for ServeHTTP kept for backwards compatibility.
+func (r *Redirector) Handler(w http.ResponseWriter, req *http.Request) {
+	r.ServeHTTP(w, req)
+}
+
+func (r *Redirector) lookupDomain(host string) []Repo {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if repos, ok := r.domains[h]; ok {
+		return repos
+	}
+	if hostname, _, err := net.SplitHostPort(h); err == nil {
+		if repos, ok := r.domains[hostname]; ok {
+			return repos
+		}
+	}
+	return r.defaultRepos
+}
+
+func (r *Redirector) matchRepo(host, urlPath string) (Repo, bool) {
+	repos := r.lookupDomain(host)
+	if len(repos) == 0 {
+		return Repo{}, false
+	}
+
+	cleaned := strings.Trim(path.Clean("/"+urlPath), "/")
+	if cleaned == "" {
+		return Repo{}, false
+	}
+
+	for _, repo := range repos {
+		if cleaned == repo.Name || strings.HasPrefix(cleaned, repo.Name+"/") {
+			return repo, true
+		}
+	}
+	return Repo{}, false
+}
+
+func isGoGet(req *http.Request) bool {
+	vals, ok := req.URL.Query()[goGetKey]
 	if !ok {
 		return false
 	}
-	if len(gGet) != 1 || gGet[0] != goGetValue {
-		log.Printf("Got request with get-go but not %q: %v", goGetValue, req.URL)
+	if len(vals) != 1 || vals[0] != goGetValue {
+		slog.Warn("unexpected go-get query parameter", "expected", goGetValue, "values", vals, "url", req.URL.String())
 		return false
 	}
 	return true
 }
 
 func (r *Redirector) handleDefault(w http.ResponseWriter, req *http.Request) {
-	d, err := ioutil.ReadFile(r.defFile)
+	if r.defFile == "" {
+		http.NotFound(w, req)
+		return
+	}
+
+	f, err := os.Open(r.defFile)
 	if err != nil {
-		http.Error(w, "something went wrong", http.StatusInternalServerError)
+		slog.Error("failed to open default file", "file", r.defFile, "err", err)
+		http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
+		return
 	}
-	if _, err := w.Write(d); err != nil {
-		log.Printf("failed to send default page")
+	defer f.Close()
+
+	stat, err := f.Stat()
+	if err != nil {
+		slog.Error("failed to stat default file", "file", r.defFile, "err", err)
+		http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
+		return
 	}
+
+	http.ServeContent(w, req, stat.Name(), stat.ModTime(), f)
 }
 
-func redirect(w http.ResponseWriter, req *http.Request, repo Repo) {
-	d := &data{
-		Path:         repo.domain + req.URL.Path,
+func (r *Redirector) serveGoImport(w http.ResponseWriter, req *http.Request, repo Repo) {
+	d := templateData{
+		ImportPrefix: repo.domain + "/" + repo.Name,
+		VCS:          repo.VCS,
 		Redirect:     repo.RedirectURL,
 		RedirectHTTP: repo.RedirectHTTP,
-		VCS:          repo.VCS,
+		GoSource:     repo.GoSource,
 	}
-	log.Printf("Redirecting %q to %+v", req.URL, d)
-	if err := respTmpl.Execute(w, d); err != nil {
-		http.Error(w, "something went wrong", http.StatusInternalServerError)
+
+	var buf bytes.Buffer
+	if err := respTmpl.Execute(&buf, d); err != nil {
+		slog.Error("failed to render go-import template", "import_prefix", d.ImportPrefix, "err", err)
+		http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
+		return
+	}
+
+	slog.Info("serving go-import", "host", req.Host, "path", req.URL.Path, "import_prefix", d.ImportPrefix, "vcs", d.VCS, "repo", d.Redirect)
+
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	if req.Method == http.MethodHead {
+		return
+	}
+	if _, err := buf.WriteTo(w); err != nil {
+		slog.Error("failed to write response", "err", err)
 	}
 }
