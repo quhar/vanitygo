@@ -4,8 +4,6 @@ package vanitygo
 import (
 	"bytes"
 	"cmp"
-	"errors"
-	"fmt"
 	"html/template"
 	"log/slog"
 	"net"
@@ -60,71 +58,25 @@ var respTmpl = template.Must(template.New("response").Parse(respTmplTxt))
 
 // New creates a new Redirector from the provided configuration.
 func New(cnf *Config) (*Redirector, error) {
-	if cnf == nil {
-		return nil, errors.New("config cannot be nil")
+	norm, err := cnf.normalize()
+	if err != nil {
+		return nil, err
 	}
 
 	rd := &Redirector{
-		domains: make(map[string][]Repo, len(cnf.Domains)),
-		defFile: strings.TrimSpace(cnf.DefaultFile),
+		domains: make(map[string][]Repo, len(norm.Domains)),
+		defFile: norm.DefaultFile,
 	}
 
-	hasDefault := false
-	for _, d := range cnf.Domains {
-		domainName := strings.TrimRight(strings.ToLower(strings.TrimSpace(d.Name)), "/")
-		if domainName == "" {
-			return nil, errors.New("domain name cannot be empty")
-		}
-		if _, exists := rd.domains[domainName]; exists {
-			return nil, fmt.Errorf("duplicate domain %q", domainName)
-		}
-		if d.IsDefault {
-			if hasDefault {
-				return nil, errors.New("multiple default domains configured")
-			}
-			hasDefault = true
-		}
-
-		seen := make(map[string]struct{}, len(d.Repos))
-		repos := make([]Repo, 0, len(d.Repos))
-		for _, r := range d.Repos {
-			name := strings.Trim(strings.TrimSpace(r.Name), "/")
-			if name == "" {
-				return nil, fmt.Errorf("domain %q: repo name cannot be empty", domainName)
-			}
-			if _, exists := seen[name]; exists {
-				return nil, fmt.Errorf("domain %q: duplicate repo %q", domainName, name)
-			}
-			seen[name] = struct{}{}
-
-			redirectURL := strings.TrimSpace(r.RedirectURL)
-			if redirectURL == "" {
-				return nil, fmt.Errorf("domain %q repo %q: redirect_url cannot be empty", domainName, name)
-			}
-
-			vcs := strings.TrimSpace(r.VCS)
-			if vcs == "" {
-				vcs = DefaultVCS
-			}
-
-			repos = append(repos, Repo{
-				domain:       domainName,
-				Name:         name,
-				VCS:          vcs,
-				RedirectURL:  redirectURL,
-				RedirectHTTP: strings.TrimSpace(r.RedirectHTTP),
-				GoSource:     strings.TrimSpace(r.GoSource),
-			})
-		}
-
+	for _, d := range norm.Domains {
 		// Sort longest prefixes first so nested repo paths match before parent paths.
-		slices.SortFunc(repos, func(a, b Repo) int {
+		slices.SortFunc(d.Repos, func(a, b Repo) int {
 			return cmp.Compare(len(b.Name), len(a.Name))
 		})
 
-		rd.domains[domainName] = repos
+		rd.domains[d.Name] = d.Repos
 		if d.IsDefault {
-			rd.defaultRepos = repos
+			rd.defaultRepos = d.Repos
 		}
 	}
 
