@@ -1,9 +1,15 @@
 # syntax=docker/dockerfile:1
 
-FROM golang:latest AS builder
+FROM golang:1.26 AS builder
 
 WORKDIR /src
+
+COPY go.mod go.sum* ./
+RUN go mod download
+
 COPY . .
+
+RUN go vet ./... && go test -v -race ./...
 
 ARG TARGETOS=linux
 ARG TARGETARCH

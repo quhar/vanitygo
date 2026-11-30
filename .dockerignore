@@ -1,8 +1,10 @@
 .git
+.gitea
 .gitignore
 Dockerfile
 .dockerignore
 README.md
 config.example.json
+renovate.json
 *.out
 *.test

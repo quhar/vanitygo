@@ -1,0 +1,77 @@
+name: Test, Build, and Push Docker Image
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  pull_request:
+  schedule:
+    # Weekly rebuild every Monday at 03:00 UTC to pick up latest Go
+    # security updates before Watchtower runs at 04:00.
+    - cron: '0 3 * * 1'
+  workflow_dispatch:
+
+jobs:
+  test-build-push:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build and run unit tests
+        run: |
+          BUILD_ARGS="--pull"
+          if [ "${{ github.event_name }}" = "schedule" ] || [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            BUILD_ARGS="--pull --no-cache"
+          fi
+          docker build $BUILD_ARGS -t git.kucharczyk.im/kuchar/vanitygo:latest .
+
+      - name: Smoke test container image
+        run: |
+          set -eu
+          NET="vanitygo-smoke-net-${{ github.run_id }}-${{ github.run_attempt }}"
+          CTR="vanitygo-smoke-${{ github.run_id }}-${{ github.run_attempt }}"
+          VOL="vanitygo-smoke-vol-${{ github.run_id }}-${{ github.run_attempt }}"
+          BUILDER_IMAGE="$(awk '/^FROM / && /golang:/ {for (i=2; i<=NF; i++) if ($i !~ /^--/) {print $i; exit}}' Dockerfile)"
+          cleanup() {
+            docker rm -f "$CTR" >/dev/null 2>&1 || true
+            docker network rm "$NET" >/dev/null 2>&1 || true
+            docker volume rm -f "$VOL" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+
+          docker volume create "$VOL"
+          docker run --rm -i -v "$VOL:/etc/vanitygo" "$BUILDER_IMAGE" \
+            sh -euc 'cat > /etc/vanitygo/config.json && chmod 0644 /etc/vanitygo/config.json' < config.example.json
+
+          docker network create "$NET"
+          docker run -d --name "$CTR" --network "$NET" --read-only \
+            -v "$VOL:/etc/vanitygo:ro" \
+            git.kucharczyk.im/kuchar/vanitygo:latest
+
+          docker run --rm --network "$NET" "$BUILDER_IMAGE" sh -euc "
+            for i in \$(seq 1 20); do
+              if curl -fsS 'http://${CTR}:8090/vanitygo?go-get=1' >/dev/null 2>&1; then
+                break
+              fi
+              sleep 0.25
+            done
+
+            curl -fsS 'http://${CTR}:8090/vanitygo?go-get=1' | grep -q 'kucharczyk.im/vanitygo git https://github.com/quhar/vanitygo'
+            curl -sS -o /dev/null -w '%{http_code}' 'http://${CTR}:8090/vanitygo' | grep -qx '302'
+            curl -sS -o /dev/null -w '%{http_code}' 'http://${CTR}:8090/nonexistent' | grep -qx '404'
+            echo 'All smoke tests passed!'
+          "
+
+      - name: Log in to Gitea Container Registry
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: git.kucharczyk.im
+          username: ${{ github.repository_owner }}
+          password: ${{ secrets.CONTAINER_PUSHER }}
+
+      - name: Push Docker image
+        if: github.event_name != 'pull_request'
+        run: docker push git.kucharczyk.im/kuchar/vanitygo:latest
