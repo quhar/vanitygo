@@ -87,3 +87,21 @@ Test it:
 curl -s "http://localhost:8090/vanitygo?go-get=1"
 curl -i "http://localhost:8090/vanitygo"
 ```
+
+Prebuilt images are published to GitHub Container Registry at `ghcr.io/quhar/vanitygo:latest`:
+
+```bash
+docker run --rm -p 8090:8090 --read-only \
+  -v /path/to/your/config-dir:/etc/vanitygo:ro \
+  ghcr.io/quhar/vanitygo:latest
+```
+
+## Development, CI/CD & Updates
+
+```bash
+go vet ./...
+go test -race -v ./...
+```
+
+- **`.github/workflows/ci.yml`**: Builds the `FROM scratch` container image (running `go vet` and `go test -race ./...`), executes a container smoke test, and pushes `ghcr.io/quhar/vanitygo:latest` using the built-in `GITHUB_TOKEN` on pushes to `master`/`main`, tags (`v*`), and weekly on Mondays at 03:00 UTC.
+- **`.github/dependabot.yml` / `renovate.json`**: Tracks weekly Go module, Docker base image, and GitHub Actions updates.
